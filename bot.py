@@ -229,6 +229,43 @@ async def _safe_set_cell(row: int, col_name: str, value, msg) -> bool:
 
     diag_log('safe_set_cell.end chat=%s order=%s row=%s col=%s', msg.chat.id, getattr(st, 'order_id', None), row, col_name)
     return True
+
+async def _safe_set_cells_batch(row: int, values: Dict[str, str], msg) -> bool:
+    """Verify the order row once, then write all supplied fields in one request."""
+    st = state_by_chat.get(msg.chat.id) if msg else None
+    if not st:
+        return False
+
+    if not row:
+        for _ in range(10):
+            await asyncio.sleep(0.5)
+            row = int(getattr(st, 'sheet_row', 0) or 0)
+            if row:
+                break
+    if not row:
+        st._pending_updates = getattr(st, '_pending_updates', [])
+        st._pending_updates.extend(values.items())
+        return True
+
+    try:
+        current_oid = (await asyncio.to_thread(get_cell, row, 'order_id') or '').strip()
+    except Exception:
+        current_oid = ''
+    if getattr(st, 'order_id', '') and current_oid != st.order_id:
+        row = await asyncio.to_thread(find_row_by_order_id, st.order_id)
+        if not row:
+            st._pending_updates = getattr(st, '_pending_updates', [])
+            st._pending_updates.extend(values.items())
+            return True
+        st.sheet_row = row
+
+    try:
+        await asyncio.to_thread(set_cells_batch, row, values)
+    except Exception:
+        logger.exception('Sheets batch write failed (row=%s, columns=%s)', row, list(values))
+        st._pending_updates = getattr(st, '_pending_updates', [])
+        st._pending_updates.extend(values.items())
+    return True
 load_dotenv()
 BOOT_TS = int(time.time())
 ORDER_PREFIX = 'VZ'
@@ -462,12 +499,39 @@ def set_cell(row: int, col_name: str, value):
             return
         _retry_sheets(ws.update_cell, row, col, str(value))
 
+def set_cells_batch(row: int, values: Dict[str, str]) -> None:
+    """Write several named columns in one Google Sheets API request."""
+    with diag_timer('sheets.set_cells_batch', row=row, columns=list(values)):
+        head = headers_map(ws)
+        data = []
+        for col_name, value in values.items():
+            col = head.get(col_name)
+            if not col:
+                logger.warning('Sheets: column %r not found', col_name)
+                continue
+            data.append({
+                'range': gspread.utils.rowcol_to_a1(row, col),
+                'values': [[str(value or '')]],
+            })
+        if data:
+            _retry_sheets(ws.batch_update, data, value_input_option='USER_ENTERED')
+
 def get_cell(row: int, col_name: str) -> str:
     with diag_timer('sheets.get_cell', row=row, col=col_name):
         col = headers_map(ws).get(col_name)
         if not col:
             return ''
         return _retry_sheets(ws.cell, row, col).value
+
+def get_row_snapshot(row: int) -> Dict[str, str]:
+    """Read one order row once and return values keyed by column name."""
+    with diag_timer('sheets.get_row_snapshot', row=row):
+        head = headers_map(ws)
+        row_values = _retry_sheets(ws.row_values, row) or []
+        return {
+            name: (str(row_values[col - 1]) if col - 1 < len(row_values) else '')
+            for name, col in head.items()
+        }
 
 def find_row_by_order_id(order_id: str) -> int:
     """Знаходимо рядок замовлення СТРОГО по order_id (повний збіг) лише в колонці order_id.
@@ -655,7 +719,7 @@ def _restore_order_state_from_sheet(chat_id: int) -> Optional['OrderState']:
         notes = rv('notes')
         voice = rv('voice_id')
 
-        st.telegram_file_ids = [p.strip() for p in files_ids.split() if p.strip()]
+        st.telegram_file_ids = [p.strip() for p in re.split(r'[\s,]+', files_ids) if p.strip()]
         st.accepted_files_count = len(st.telegram_file_ids)
         st.links_external = [u for u in links.split() if u]
         st.accepted_links_count = len(st.links_external)
@@ -1326,12 +1390,23 @@ async def watch_links_wave(chat_id: int, order_id: str, wave_id: int, upload_tok
 # The file tail window logic has been removed.  Late uploads after the user presses Done are no longer accepted.
 
 def append_telegram_file_id_unique(row: int, file_id: str) -> str:
-    prev = (get_cell(row, 'files_telegram_id') or '').strip()
-    parts = [p.strip() for p in prev.split() if p.strip()]
-    if file_id not in parts:
-        parts.append(file_id)
-        set_cell(row, 'files_telegram_id', ' '.join(parts))
-    return ' '.join(parts)
+    # Keep the complete read-modify-write operation serialized. Without this,
+    # two parallel files can both read the old value and overwrite each other.
+    with ORDER_WRITE_LOCK:
+        prev = (get_cell(row, 'files_telegram_id') or '').strip()
+        parts = [p.strip() for p in re.split(r'[\s,]+', prev) if p.strip()]
+        if file_id not in parts:
+            parts.append(file_id)
+            set_cell(row, 'files_telegram_id', ', '.join(parts))
+        return ', '.join(parts)
+
+def set_files_received_unless_final(row: int) -> None:
+    """Do not let a late background upload overwrite a completed order."""
+    with ORDER_WRITE_LOCK:
+        current_status = (get_cell(row, 'status') or '').strip()
+        if current_status in {'order_submitted', 'cancelled', 'cancelled_by_user', 'auto_cancelled'}:
+            return
+        set_cell(row, 'status', 'files_received')
 
 # The batch acknowledgement logic has been removed.  Waves are acknowledged
 # exclusively through the watch_files_wave/watch_links_wave coroutine.
@@ -1375,17 +1450,22 @@ async def handle_telegram_upload(msg: Message, st: 'OrderState', silent: bool = 
     async def _post_file_best_effort(row_snapshot: int, order_id_snapshot: str):
         try:
             # Upload file to channel with retries
+            sent_to_channel = False
             for attempt in range(3):
                 try:
                     if msg.content_type == ContentType.DOCUMENT:
                         await bot.send_document(FILES_CHANNEL_ID, file_id, caption=caption)
                     else:
                         await bot.send_photo(FILES_CHANNEL_ID, file_id, caption=caption)
+                    sent_to_channel = True
                     break
                 except Exception:
                     logger.exception('Send to channel failed, attempt %s/3', attempt + 1)
                     if attempt < 2:
                         await asyncio.sleep(1 * (2 ** attempt))
+            if not sent_to_channel:
+                logger.error('File was not saved to channel after 3 attempts (order=%s)', order_id_snapshot)
+                return
             # Write file_id to Sheets with retries
             for attempt in range(3):
                 try:
@@ -1394,7 +1474,7 @@ async def handle_telegram_upload(msg: Message, st: 'OrderState', silent: bool = 
                         row = find_row_by_order_id(order_id_snapshot)
                     if row:
                         await _append_telegram_file_id_unique_async(row, file_id)
-                        await asyncio.to_thread(set_cell, row, 'status', 'files_received')
+                        await asyncio.to_thread(set_files_received_unless_final, row)
                     break
                 except Exception:
                     logger.exception('files_telegram_id write failed, attempt %s/3', attempt + 1)
@@ -1431,7 +1511,7 @@ async def _warn_or_reset_to_menu(msg: Message, st: "OrderState") -> bool:
 
 
 def main_kb() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='🧾 Зробити замовлення'), KeyboardButton(text='📷 Instagram')], [KeyboardButton(text="☎️ Зв'язатися з техніком"), KeyboardButton(text='📂 Завантажити прайс')]], resize_keyboard=True)
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='🧾 Зробити замовлення'), KeyboardButton(text='📷 Instagram')], [KeyboardButton(text="☎️ Зв'язатися з техніком"), KeyboardButton(text='📂 Завантажити прайс')]], resize_keyboard=True, is_persistent=True)
 
 def files_method_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='📁 Завантажити у бот (до 2Гб)')], [KeyboardButton(text='🔗 Надати посилання')], [KeyboardButton(text='✉️ Надіслати на e-mail')], [KeyboardButton(text='Відбитки')], [KeyboardButton(text='⬅️ Назад'), KeyboardButton(text='🏠 Головне меню')]], resize_keyboard=True, one_time_keyboard=True)
@@ -1704,8 +1784,14 @@ def nz(v):
     """Return em dash instead of None/empty/"None" strings for user-facing text."""
     return v if v not in (None, '', 'None') else '—'
 
-def build_summary_text(st: OrderState) -> str:
-    v = lambda name: get_cell(st.sheet_row, name)
+def build_summary_text(st: OrderState, row_snapshot: Optional[Dict[str, str]] = None) -> str:
+    snapshot = row_snapshot or {}
+    state_fallback = {
+        'patient_lastname': getattr(st, 'patient_lastname', ''),
+        'work_type': getattr(st, 'work_type', ''),
+        'due_date': getattr(st, 'due_date_iso', ''),
+    }
+    v = lambda name: snapshot.get(name, state_fallback.get(name, ''))
 
     # сирий вміст комірки
     fm_raw = (v('files_method') or '').strip()
@@ -2961,42 +3047,50 @@ async def finalize_order(msg: Message, st: OrderState):
                 st.sheet_row = new_row or st.sheet_row
             except Exception:
                 logger.exception('Failed to append replacement row for missing order')
-            # Restore key fields that were collected earlier
+            # Restore key fields that were collected earlier in one request.
             row = st.sheet_row
             if row:
                 try:
+                    restore_values = {}
                     if st.patient_lastname:
-                        with diag_timer('finalize.restore.patient_lastname', row=row, order_id=st.order_id):
-                            set_cell(row, 'patient_lastname', st.patient_lastname)
+                        restore_values['patient_lastname'] = st.patient_lastname
                     if st.work_type:
-                        with diag_timer('finalize.restore.work_type', row=row, order_id=st.order_id):
-                            set_cell(row, 'work_type', st.work_type)
+                        restore_values['work_type'] = st.work_type
                     if st.due_date_iso:
                         # Convert ISO date (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS) to dd.mm
                         try:
                             dt = datetime.fromisoformat(st.due_date_iso)
-                            with diag_timer('finalize.restore.due_date', row=row, order_id=st.order_id):
-                                set_cell(row, 'due_date', dt.strftime('%d.%m.%Y'))
+                            restore_values['due_date'] = dt.strftime('%d.%m.%Y')
                         except Exception:
                             pass
                     # NP delivery refs if available
                     if getattr(st, 'np_city_ref', None):
-                        with diag_timer('finalize.restore.np_city_ref', row=row, order_id=st.order_id):
-                            set_cell(row, 'np_city_ref', st.np_city_ref)
+                        restore_values['np_city_ref'] = st.np_city_ref
                     if getattr(st, 'np_warehouse_ref', None):
-                        with diag_timer('finalize.restore.np_warehouse_ref', row=row, order_id=st.order_id):
-                            set_cell(row, 'np_warehouse_ref', st.np_warehouse_ref)
+                        restore_values['np_warehouse_ref'] = st.np_warehouse_ref
+                    if restore_values:
+                        with diag_timer('finalize.restore.batch', row=row, order_id=st.order_id):
+                            set_cells_batch(row, restore_values)
                 except Exception:
                     logger.exception('Failed to restore data to replacement row')
         # Set the final status
         if getattr(st, 'sheet_row', 0):
             try:
                 with diag_timer('finalize.set_status', row=st.sheet_row, order_id=st.order_id):
-                    set_cell(st.sheet_row, 'status', 'order_submitted')
+                    with ORDER_WRITE_LOCK:
+                        set_cell(st.sheet_row, 'status', 'order_submitted')
             except Exception:
                 logger.exception('Failed to set final status')
     except Exception:
         logger.exception('Error during finalize_order')
+
+    # One row read supplies every value used by the final message.
+    summary_snapshot = {}
+    if getattr(st, 'sheet_row', 0):
+        try:
+            summary_snapshot = await asyncio.to_thread(get_row_snapshot, st.sheet_row)
+        except Exception:
+            logger.exception('Failed to read final order snapshot (row=%s)', st.sheet_row)
 
     # Notify technicians about the submitted order.
     # This was missing, so notify_admin_new_order existed but was never called.
@@ -3009,7 +3103,7 @@ async def finalize_order(msg: Message, st: OrderState):
     # Send summary and reset state
     try:
         with diag_timer('finalize.answer_summary', chat_id=msg.chat.id, order_id=st.order_id):
-            await msg.answer(build_summary_text(st), parse_mode='HTML', reply_markup=main_kb())
+            await msg.answer(build_summary_text(st, summary_snapshot), parse_mode='HTML', reply_markup=main_kb())
     except Exception:
         logger.exception('Failed to send summary')
     # Reset state for this chat
@@ -3161,6 +3255,9 @@ async def flow(msg: Message):
         return
     st = state_by_chat.get(msg.chat.id)
     text = (msg.text or '').strip()
+    if st and st.delivery_step == 'saved_pick' and text == NP_MENU_USE_SAVED:
+        await _show_np_saved_list(msg)
+        return
     if text == '⬅️ Назад':
         st.confirm_exit = False
         if st and st.step in ('await_tele_files', 'await_links', 'email_wait_done'):
@@ -3507,15 +3604,17 @@ async def flow(msg: Message):
             if len(profiles) == 1:
                 p = profiles[0]
                 phone_val = normalize_ua_phone(p.get('recipient_phone', '')) or p.get('recipient_phone', '')
-                if not await _safe_set_cell(st.sheet_row, 'recipient_name', p.get('recipient_name', ''), msg): return
-                if not await _safe_set_cell(st.sheet_row, 'recipient_phone', phone_val, msg): return
-                if not await _safe_set_cell(st.sheet_row, 'np_city_name', p.get('np_city_name', ''), msg): return
-                if not await _safe_set_cell(st.sheet_row, 'np_warehouse_desc', p.get('np_warehouse_desc', ''), msg): return
-                if p.get('np_city_ref'):
-                    if not await _safe_set_cell(st.sheet_row, 'np_city_ref', p['np_city_ref'], msg): return
-                    st.np_city_ref = p['np_city_ref']
-                if p.get('np_warehouse_ref'):
-                    if not await _safe_set_cell(st.sheet_row, 'np_warehouse_ref', p['np_warehouse_ref'], msg): return
+                delivery_values = {
+                    'recipient_name': p.get('recipient_name', ''),
+                    'recipient_phone': phone_val,
+                    'np_city_name': p.get('np_city_name', ''),
+                    'np_warehouse_desc': p.get('np_warehouse_desc', ''),
+                    'np_city_ref': p.get('np_city_ref', ''),
+                    'np_warehouse_ref': p.get('np_warehouse_ref', ''),
+                }
+                if not await _safe_set_cells_batch(st.sheet_row, delivery_values, msg): return
+                st.np_city_ref = delivery_values['np_city_ref']
+                st.np_warehouse_ref = delivery_values['np_warehouse_ref']
                 try:
                     np_profile_upsert(msg.chat.id, {'recipient_name': get_cell(st.sheet_row, 'recipient_name'), 'recipient_phone': normalize_ua_phone(get_cell(st.sheet_row, 'recipient_phone')) or get_cell(st.sheet_row, 'recipient_phone'), 'np_city_name': get_cell(st.sheet_row, 'np_city_name'), 'np_city_ref': get_cell(st.sheet_row, 'np_city_ref'), 'np_warehouse_desc': get_cell(st.sheet_row, 'np_warehouse_desc'), 'np_warehouse_ref': get_cell(st.sheet_row, 'np_warehouse_ref')})
                 except Exception:
@@ -3542,7 +3641,7 @@ async def flow(msg: Message):
                     short_name = full_name
                 text_btn = f"{short_name} • {pr.get('np_city_name', '')} • {pr.get('np_warehouse_desc', '')}"[:64]
                 rows.append([InlineKeyboardButton(text=text_btn, callback_data=f"np_pick:{pr.get('_row', '0')}")])
-            resp = await msg.answer('Оберіть збережену адресу:', reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            resp = await msg.answer('<b>ОБЕРІТЬ</b> потрібну збережену адресу:', reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode='HTML')
             st = state_by_chat.get(msg.chat.id)
             if st:
                 st.last_inline_msg_id = resp.message_id
@@ -3842,15 +3941,17 @@ async def np_use_saved_cb(q: CallbackQuery):
     if len(profiles) == 1:
         p = profiles[0]
         phone_val = normalize_ua_phone(p.get('recipient_phone', '')) or p.get('recipient_phone', '')
-        if not await _safe_set_cell(st.sheet_row, 'recipient_name', p.get('recipient_name', ''), q.message): return await q.answer()
-        if not await _safe_set_cell(st.sheet_row, 'recipient_phone', phone_val, q.message): return await q.answer()
-        if not await _safe_set_cell(st.sheet_row, 'np_city_name', p.get('np_city_name', ''), q.message): return await q.answer()
-        if not await _safe_set_cell(st.sheet_row, 'np_warehouse_desc', p.get('np_warehouse_desc', ''), q.message): return await q.answer()
-        if p.get('np_city_ref'):
-            if not await _safe_set_cell(st.sheet_row, 'np_city_ref', p['np_city_ref'], q.message): return await q.answer()
-            st.np_city_ref = p['np_city_ref']
-        if p.get('np_warehouse_ref'):
-            if not await _safe_set_cell(st.sheet_row, 'np_warehouse_ref', p['np_warehouse_ref'], q.message): return await q.answer()
+        delivery_values = {
+            'recipient_name': p.get('recipient_name', ''),
+            'recipient_phone': phone_val,
+            'np_city_name': p.get('np_city_name', ''),
+            'np_warehouse_desc': p.get('np_warehouse_desc', ''),
+            'np_city_ref': p.get('np_city_ref', ''),
+            'np_warehouse_ref': p.get('np_warehouse_ref', ''),
+        }
+        if not await _safe_set_cells_batch(st.sheet_row, delivery_values, q.message): return await q.answer()
+        st.np_city_ref = delivery_values['np_city_ref']
+        st.np_warehouse_ref = delivery_values['np_warehouse_ref']
         # Do not upsert the profile when using a saved address.  We only
         # upsert on new addresses; otherwise duplicates may be created.  Simply
         # inform the user that the delivery data has been applied and proceed.
@@ -3877,7 +3978,7 @@ async def np_use_saved_cb(q: CallbackQuery):
         text = f"{short_name} • {pr.get('np_city_name', '')} • {pr.get('np_warehouse_desc', '')}"[:64]
         rows.append([InlineKeyboardButton(text=text, callback_data=f"np_pick:{pr['_row']}")])
     rows += [[InlineKeyboardButton(text='✏️ Заповнити нову адресу', callback_data='np_start')], [InlineKeyboardButton(text='⏭️ Пропустити', callback_data='np_skip')]]
-    resp = await q.message.answer('Оберіть збережену адресу:', reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    resp = await q.message.answer('<b>ОБЕРІТЬ</b> потрібну збережену адресу:', reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode='HTML')
     if st:
         st.delivery_step = 'saved_pick'
         st.step = ''
@@ -3921,15 +4022,17 @@ async def np_pick_cb(q: CallbackQuery):
         c = head.get(k)
         return row_vals[c - 1] if c and c - 1 < len(row_vals) else ''
     phone_val = normalize_ua_phone(v('recipient_phone')) or v('recipient_phone')
-    if not await _safe_set_cell(st.sheet_row, 'recipient_name', v('recipient_name'), q.message): return
-    if not await _safe_set_cell(st.sheet_row, 'recipient_phone', phone_val, q.message): return
-    if not await _safe_set_cell(st.sheet_row, 'np_city_name', v('np_city_name'), q.message): return
-    if not await _safe_set_cell(st.sheet_row, 'np_warehouse_desc', v('np_warehouse_desc'), q.message): return
-    if head.get('np_city_ref'):
-        if not await _safe_set_cell(st.sheet_row, 'np_city_ref', v('np_city_ref'), q.message): return
-        st.np_city_ref = v('np_city_ref')
-    if head.get('np_warehouse_ref'):
-        if not await _safe_set_cell(st.sheet_row, 'np_warehouse_ref', v('np_warehouse_ref'), q.message): return
+    delivery_values = {
+        'recipient_name': v('recipient_name'),
+        'recipient_phone': phone_val,
+        'np_city_name': v('np_city_name'),
+        'np_warehouse_desc': v('np_warehouse_desc'),
+        'np_city_ref': v('np_city_ref'),
+        'np_warehouse_ref': v('np_warehouse_ref'),
+    }
+    if not await _safe_set_cells_batch(st.sheet_row, delivery_values, q.message): return
+    st.np_city_ref = delivery_values['np_city_ref']
+    st.np_warehouse_ref = delivery_values['np_warehouse_ref']
     await q.message.answer('Дані доставки підставлено.')
     await q.message.answer('Оберіть спосіб передачі файлів:', reply_markup=files_method_kb())
     st.delivery_step = ''
@@ -4045,7 +4148,7 @@ async def _show_np_saved_list(msg):
             )
         ])
     markup = InlineKeyboardMarkup(inline_keyboard=rows)
-    sent = await msg.answer('Оберіть збережену адресу:', reply_markup=markup)
+    sent = await msg.answer('<b>ОБЕРІТЬ</b> потрібну збережену адресу:', reply_markup=markup, parse_mode='HTML')
 
     if st:
         st.last_inline_msg_id = getattr(sent, "message_id", None)
